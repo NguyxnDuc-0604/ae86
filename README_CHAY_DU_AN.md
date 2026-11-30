@@ -66,6 +66,16 @@ Khi push lên `main`, CD chạy kiểm thử, build thử container và kiểm t
 
 Nếu chỉ chạy trên máy cá nhân, không cần VPS hoặc SSH secrets. Bước deploy VPS mặc định được bỏ qua; build và publish image vẫn chạy. Để dùng bản sửa trên GitHub, cần commit và push các thay đổi của dự án lên `main`. Chạy lại workflow của commit cũ vẫn sử dụng cấu hình cũ.
 
+### Lỗi GHCR `permission_denied: write_package`
+
+Run CD của commit `33b0f54` build thành công nhưng không có quyền push hai package `museum-ai` và `museum-frontend`. Workflow đã khai báo `packages: write`; quyền này không tự cấp quyền ghi lên package có sẵn chưa cho repository truy cập.
+
+CI, CD và Compose production hiện dùng tên riêng `ae86-museum-ai` và `ae86-museum-frontend` để tránh đụng hai package cũ. Khi publish package mới bằng `GITHUB_TOKEN`, GitHub tự liên kết package với repository chạy workflow. Metadata của image vẫn được truyền qua `docker/metadata-action` để gắn nguồn repository.
+
+Nếu package tên mới đã tồn tại và vẫn báo cùng lỗi: mở package đó trong GitHub → **Package settings → Manage Actions access → Add repository**, chọn `ae86` và cấp quyền **Write**, rồi chạy lại CD của commit mới. Không cần xóa package hoặc tạo personal access token. Chính sách tài khoản/tổ chức cũng phải cho phép tạo và ghi package.
+
+Tham khảo: [quyền GITHUB_TOKEN và liên kết container package](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#pushing-container-images).
+
 Để bật deploy VPS:
 
 1. VPS Linux cần Docker Engine, Docker Compose hỗ trợ `up --wait`, và tài khoản SSH có quyền chạy Docker.

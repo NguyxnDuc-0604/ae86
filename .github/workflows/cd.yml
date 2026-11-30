@@ -29,9 +29,9 @@ jobs:
       matrix:
         include:
           - service: ai-pipeline-service
-            image: museum-ai
+            image: ae86-museum-ai
           - service: frontend
-            image: museum-frontend
+            image: ae86-museum-frontend
     steps:
       - uses: actions/checkout@v4
       - name: Normalize registry owner
