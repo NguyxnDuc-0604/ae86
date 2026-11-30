@@ -2,6 +2,7 @@ import AudioPlayer from './AudioPlayer'
 import { LANGUAGES } from './LanguageSelector'
 import { FileAudio, Quote } from 'lucide-react'
 import './TranslationCard.css'
+import { audioUrl } from '../utils/audio'
 
 /**
  * TranslationCard — hiển thị kết quả dịch + audio player cho 1 ngôn ngữ
@@ -11,9 +12,7 @@ export default function TranslationCard({ result, index }) {
   const langLabel = langInfo ? `${langInfo.flag} ${langInfo.nativeName}` : result.language
 
   // Build full URL for audio — src starts with "output/..."
-  const audioSrc = result.audio_file_path
-    ? `/${result.audio_file_path}?t=${Date.now()}`
-    : null
+  const audioSrc = audioUrl(result.audio_file_path)
 
   return (
     <div

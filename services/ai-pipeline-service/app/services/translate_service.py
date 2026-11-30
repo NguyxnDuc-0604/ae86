@@ -1,72 +1,93 @@
-import urllib.parse
+﻿import re
+import unicodedata
 import requests
+from deep_translator import GoogleTranslator as _GoogleTranslator
+from bs4 import BeautifulSoup
 from app.utils.glossary import apply_glossary
+from app.services.languages import normalize_language
 
-try:
-    from deep_translator import GoogleTranslator
-    HAS_DEEP_TRANSLATOR = True
-except ImportError:
-    HAS_DEEP_TRANSLATOR = False
 
-# Ánh xạ mã ngôn ngữ chuẩn Google Translate
-LANG_CODE_MAPPING = {
-    "zh": "zh-CN",
-    "zh-cn": "zh-CN",
-    "zh-CN": "zh-CN",
-}
+class TranslationError(RuntimeError):
+    pass
+
+
+class GoogleTranslator(_GoogleTranslator):
+    """The upstream helper has no HTTP timeout; bound every network request."""
+    def translate(self, text, **kwargs):
+        params = {**self._url_params, 'sl': self._source, 'tl': self._target, self.payload_key: text}
+        response = requests.get(self._base_url, params=params, proxies=self.proxies, timeout=(10, 20))
+        response.raise_for_status()
+        soup = BeautifulSoup(response.text, 'html.parser')
+        element = soup.find(self._element_tag, self._element_query)
+        if element is None:
+            element = soup.find(self._element_tag, self._alt_element_query)
+        if element is None:
+            raise TranslationError('Dịch vụ dịch chưa trả về bản dịch hợp lệ.')
+        return element.get_text(strip=True)
+
+
+def _fold(text: str) -> str:
+    text = unicodedata.normalize('NFD', text.lower()).replace('đ', 'd')
+    return ' '.join(''.join(c for c in text if not unicodedata.combining(c)).split())
+
+
+def validate_translation(source: str, translated: str, target_lang: str) -> str:
+    """Reject unchanged Vietnamese, including text with accents stripped."""
+    if not isinstance(translated, str) or not translated.strip():
+        raise TranslationError('Dịch vụ dịch trả về nội dung trống.')
+    if normalize_language(target_lang) != 'vi' and _fold(source) == _fold(translated):
+        # Short names, numbers and acronyms may legitimately remain unchanged.
+        if len(re.findall(r'\w+', source)) >= 5:
+            raise TranslationError('Bản dịch vẫn là tiếng Việt. Vui lòng thử lại khi có Internet.')
+    return translated.strip()
+
+
+def _chunks(text: str, limit: int = 3500):
+    while len(text) > limit:
+        split = text.rfind(' ', 0, limit + 1)
+        if split <= 0:
+            split = limit
+        yield text[:split]
+        text = text[split:].lstrip()
+    if text:
+        yield text
+
 
 def translate_via_google_api(text: str, target_lang: str) -> str:
-    """Fallback dịch trực tiếp qua Google Translate Web API miễn phí (không cần API key)"""
-    lang = LANG_CODE_MAPPING.get(target_lang.lower(), target_lang)
-    url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl=vi&tl={lang}&dt=t&q={urllib.parse.quote(text)}"
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-    
-    response = requests.get(url, headers=headers, timeout=10)
-    if response.status_code == 200:
-        data = response.json()
-        if data and isinstance(data, list) and len(data) > 0 and isinstance(data[0], list):
-            translated_sentences = [part[0] for part in data[0] if part and len(part) > 0 and part[0]]
-            return "".join(translated_sentences)
-    raise Exception(f"Google Web API returned status {response.status_code}")
+    target = normalize_language(target_lang)
+    response = requests.get(
+        'https://translate.googleapis.com/translate_a/single',
+        params={'client': 'gtx', 'sl': 'vi', 'tl': 'zh-CN' if target == 'zh' else target,
+                'dt': 't', 'q': text},
+        headers={'User-Agent': 'Mozilla/5.0'}, timeout=(10, 30),
+    )
+    response.raise_for_status()
+    data = response.json()
+    if not isinstance(data, list) or not data or not isinstance(data[0], list):
+        raise TranslationError('Dữ liệu trả về từ dịch vụ dịch không hợp lệ.')
+    translated = ''.join(part[0] for part in data[0]
+                         if isinstance(part, list) and part and isinstance(part[0], str))
+    return validate_translation(text, translated, target)
+
 
 def translate_text(text: str, target_lang: str) -> str:
-    """
-    Dịch văn bản tiếng Việt sang ngôn ngữ đích chuẩn xác và áp dụng Glossary lịch sử
-    """
+    target = normalize_language(target_lang)
     if not text or not text.strip():
-        return ""
+        return ''
+    text = text.strip()
+    if target == 'vi':
+        return text
+    try:
+        def translate_chunk(chunk):
+            try:
+                result = GoogleTranslator(source='vi', target='zh-CN' if target == 'zh' else target).translate(chunk)
+                return validate_translation(chunk, result, target)
+            except Exception:
+                return translate_via_google_api(chunk, target)
 
-    clean_target = target_lang.lower().strip()
-    if clean_target == "vi":
-        return text.strip()
-
-    # Chuẩn hoá mã ngôn ngữ
-    lang_for_google = LANG_CODE_MAPPING.get(clean_target, clean_target)
-
-    translated = None
-
-    # Phương án 1: Dùng deep_translator
-    if HAS_DEEP_TRANSLATOR:
-        try:
-            translator = GoogleTranslator(source="vi", target=lang_for_google)
-            # Nếu văn bản dài hơn 4500 ký tự thì chia đoạn
-            if len(text) > 4000:
-                chunks = [text[i:i+3500] for i in range(0, len(text), 3500)]
-                translated = " ".join([translator.translate(chunk) for chunk in chunks])
-            else:
-                translated = translator.translate(text)
-        except Exception as e:
-            print(f"[WARN] deep_translator error: {e}, falling back to web API...")
-
-    # Phương án 2: Fallback qua Web API
-    if not translated:
-        try:
-            translated = translate_via_google_api(text, lang_for_google)
-        except Exception as e:
-            print(f"[ERROR] Both translation methods failed: {e}")
-            # Nếu mất mạng hoàn toàn thì giữ nguyên text
-            translated = text
-
-    # Áp dụng từ điển thuật ngữ lịch sử (Glossary) sau khi dịch (FR-10, BR-02)
-    final_text = apply_glossary(translated, clean_target)
-    return final_text
+        translated = ' '.join(translate_chunk(chunk) for chunk in _chunks(text))
+        validate_translation(text, translated, target)
+        return apply_glossary(translated, target)
+    except (requests.RequestException, ValueError, TypeError, TranslationError) as exc:
+        # Never substitute the source text: that poisons the translation/audio cache.
+        raise TranslationError(f'Không thể dịch sang {target}. Kiểm tra Internet và thử lại.') from exc

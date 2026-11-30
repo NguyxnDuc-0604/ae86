@@ -1,0 +1,2 @@
+﻿Legacy reference only. These PostgreSQL/SQLite scripts are no longer used by the application or CI.
+Use ../create_sqlserver.sql in SSMS for the current SQL Server schema.

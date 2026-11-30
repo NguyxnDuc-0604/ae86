@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import {
   Headphones, Loader2, AlertCircle, RotateCcw, Sparkles, ChevronDown, ChevronUp
@@ -24,6 +24,16 @@ export default function TranslatePage() {
   const [error, setError] = useState(null)
   const [history, setHistory] = useState([])
   const [showHistory, setShowHistory] = useState(false)
+  const activeRequest = useRef(null)
+
+  useEffect(() => () => activeRequest.current?.abort(), [])
+
+  const invalidateResult = () => {
+    activeRequest.current?.abort()
+    setResults([])
+    setError(null)
+    setIsLoading(false)
+  }
 
   // Nếu có ?text= param từ trang chủ → auto-fill
   useEffect(() => {
@@ -40,9 +50,13 @@ export default function TranslatePage() {
     setIsLoading(true)
     setError(null)
     setResults([])
+    activeRequest.current?.abort()
+    const controller = new AbortController()
+    activeRequest.current = controller
 
     try {
-      const data = await processAudio(text, [selectedLang])
+      const data = await processAudio(text, [selectedLang], null, { signal: controller.signal })
+      if (controller.signal.aborted) return
 
       if (data.results && data.results.length > 0) {
         setResults(data.results)
@@ -62,9 +76,10 @@ export default function TranslatePage() {
         setError('API trả về kết quả rỗng. Kiểm tra lại backend.')
       }
     } catch (err) {
+      if (controller.signal.aborted) return
       setError(err.message || 'Lỗi không xác định. Đảm bảo backend đang chạy tại localhost:8000.')
     } finally {
-      setIsLoading(false)
+      if (!controller.signal.aborted) setIsLoading(false)
     }
   }
 
@@ -75,12 +90,14 @@ export default function TranslatePage() {
   }
 
   const handleExampleClick = (example) => {
+    invalidateResult()
     setText(example)
     setResults([])
     setError(null)
   }
 
   const handleReset = () => {
+    invalidateResult()
     setText('')
     setResults([])
     setError(null)
@@ -94,7 +111,7 @@ export default function TranslatePage() {
             <span className="gradient-text">Thuyết Minh</span> Đa Ngôn Ngữ
           </h1>
           <p className="text-sm" style={{ color: 'var(--color-text-secondary)', marginTop: '0.25rem' }}>
-            Dịch thuật AI + Sinh giọng đọc Neural — hỗ trợ 13 ngôn ngữ
+            Dịch thuật AI và giọng đọc — hỗ trợ {LANGUAGES.length} ngôn ngữ
           </p>
         </div>
 
@@ -115,7 +132,7 @@ export default function TranslatePage() {
                 id="sourceText"
                 className="form-textarea"
                 value={text}
-                onChange={(e) => setText(e.target.value)}
+                onChange={(e) => { invalidateResult(); setText(e.target.value) }}
                 onKeyDown={handleKeyDown}
                 placeholder="Nhập nội dung thuyết minh tiếng Việt..."
                 maxLength={4900}
@@ -147,7 +164,11 @@ export default function TranslatePage() {
             {/* Language selector */}
             <div className="translate-panel__section">
               <label className="form-label">Chọn ngôn ngữ đích</label>
-              <LanguageSelector selected={selectedLang} onChange={setSelectedLang} />
+              <LanguageSelector selected={selectedLang} onChange={language => {
+                if (language === selectedLang) return
+                invalidateResult()
+                setSelectedLang(language)
+              }} />
             </div>
 
             {/* Action buttons */}

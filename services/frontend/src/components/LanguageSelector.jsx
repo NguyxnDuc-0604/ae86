@@ -5,7 +5,7 @@ export const LANGUAGES = [
   { code: 'fr',    label: 'Français',   flag: '🇫🇷', nativeName: 'Français' },
   { code: 'ja',    label: 'Japanese',   flag: '🇯🇵', nativeName: '日本語' },
   { code: 'ko',    label: 'Korean',     flag: '🇰🇷', nativeName: '한국어' },
-  { code: 'zh-CN', label: 'Chinese',    flag: '🇨🇳', nativeName: '中文' },
+  { code: 'zh', label: 'Chinese',    flag: '🇨🇳', nativeName: '中文' },
   { code: 'de',    label: 'Deutsch',    flag: '🇩🇪', nativeName: 'Deutsch' },
   { code: 'es',    label: 'Spanish',    flag: '🇪🇸', nativeName: 'Español' },
   { code: 'it',    label: 'Italian',    flag: '🇮🇹', nativeName: 'Italiano' },
@@ -14,6 +14,9 @@ export const LANGUAGES = [
   { code: 'ar',    label: 'Arabic',     flag: '🇸🇦', nativeName: 'العربية' },
   { code: 'pt',    label: 'Portuguese', flag: '🇧🇷', nativeName: 'Português' },
   { code: 'vi',    label: 'Vietnamese', flag: '🇻🇳', nativeName: 'Tiếng Việt' },
+  { code: 'id',    label: 'Indonesian', flag: '🇮🇩', nativeName: 'Bahasa Indonesia' },
+  { code: 'km',    label: 'Khmer', flag: '🇰🇭', nativeName: 'ភាសាខ្មែរ' },
+  { code: 'lo',    label: 'Lao', flag: '🇱🇦', nativeName: 'ພາສາລາວ' },
 ]
 
 /**

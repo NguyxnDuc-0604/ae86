@@ -1,4 +1,4 @@
-﻿from fastapi import FastAPI, HTTPException, Query, Request, Depends
+from fastapi import FastAPI, HTTPException, Query, Request, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -10,10 +10,13 @@ import json
 import time
 import uuid
 import asyncio
+import hashlib
+from decimal import Decimal
 from datetime import datetime
 from sqlalchemy.orm import Session
+from sqlalchemy import text, or_
 
-from app.db.database import engine, Base, SessionLocal, get_db
+from app.db.database import engine, Base, SessionLocal, get_db, SQLSERVER_DATABASE, SQLSERVER_SERVER
 from app.db.models import (
     Exhibit,
     ContentSource,
@@ -25,8 +28,11 @@ from app.db.models import (
     SupportedLanguage
 )
 from app.db.seed import seed_database
-from app.services.translate_service import translate_text
-from app.services.tts_service import generate_audio
+from app.db.seed_content import INITIAL_EXHIBITS, MULTILINGUAL_SEEDS
+from app.services.translate_service import translate_text, validate_translation, TranslationError
+from app.services.languages import normalize_language, VOICE_MAPPING, valid_voice
+from app.services.tts_service import generate_audio, audio_duration, SpeechError
+from app.services.content_service import bundled_translation
 from app.db.utility import list_table_names, fetch_table_rows
 
 @asynccontextmanager
@@ -40,7 +46,7 @@ async def lifespan(app: FastAPI):
         finally:
             db.close()
     except Exception as err:
-        print(f"[DB-INIT-WARN] Loi khoi tao CSDL: {err}")
+        raise RuntimeError("Cannot initialize SQL Server. Run setup_sqlserver.py first and check the SQL Server service.") from err
     yield
 
 
@@ -78,10 +84,10 @@ app.add_middleware(
 )
 
 # Thư mục chứa audio file
-os.makedirs("./output", exist_ok=True)
-app.mount("/output", StaticFiles(directory="./output"), name="output")
+app.mount("/output", StaticFiles(directory=OUTPUT_DIR), name="output")
 
 TRANSLATION_CACHE: Dict[str, Any] = {}
+AUDIO_LOCKS: Dict[str, asyncio.Lock] = {}
 
 # ====================================================================
 # 🟢 REAL-TIME VISITOR TRACKING & ACTIVE SESSIONS
@@ -98,7 +104,7 @@ def clean_expired_sessions(timeout_seconds: int = 25):
         del ACTIVE_SESSIONS[sid]
 
 def generate_subtitle_timestamps(text: str, total_duration: float = None):
-    raw_sentences = re.split(r'(?<=[.!?。！？])\s+', text.strip())
+    raw_sentences = re.split(r'(?<=[。！？។])\s*|(?<=[.!?])\s+', text.strip())
     sentences = [s.strip() for s in raw_sentences if s.strip()]
     if not sentences:
         sentences = [text.strip()]
@@ -113,7 +119,6 @@ def generate_subtitle_timestamps(text: str, total_duration: float = None):
     current_time = 0.0
     for idx, sentence in enumerate(sentences):
         sentence_duration = (len(sentence) / total_chars) * duration
-        sentence_duration = max(sentence_duration, 1.2)
         end_time = round(current_time + sentence_duration, 2)
         
         timestamps.append({
@@ -126,9 +131,24 @@ def generate_subtitle_timestamps(text: str, total_duration: float = None):
 
     return timestamps
 
+def find_exhibit(db, identifier, public=False):
+    value = identifier.strip()
+    conditions = [Exhibit.code == value.upper()]
+    try:
+        conditions.append(Exhibit.id == str(uuid.UUID(value)))
+    except ValueError:
+        pass
+    query = db.query(Exhibit)
+    if public:
+        query = query.filter(Exhibit.is_active == True, Exhibit.is_published == True)
+    if re.fullmatch(r"EX-\d+", value, re.IGNORECASE):
+        return query.order_by(Exhibit.created_at, Exhibit.id).offset(max(int(value[3:]) - 1, 0)).first()
+    return query.filter(or_(*conditions)).first()
+
+
 def format_exhibit_response(exhibit: Exhibit, db: Session, idx: int = 1) -> dict:
     """Format đối tượng Exhibit ORM thành dictionary đầy đủ cho Frontend"""
-    content_src = db.query(ContentSource).filter_by(exhibit_id=exhibit.id).first()
+    content_src = db.query(ContentSource).filter_by(exhibit_id=exhibit.id).order_by(ContentSource.content_version.desc()).first()
     original_text = content_src.original_text if content_src else ""
     return {
         "id": exhibit.id,
@@ -139,8 +159,8 @@ def format_exhibit_response(exhibit: Exhibit, db: Session, idx: int = 1) -> dict
         "room_id": exhibit.room_id,
         "zone": exhibit.zone,
         "period": exhibit.period or "",
-        "latitude": exhibit.latitude,
-        "longitude": exhibit.longitude,
+        "latitude": float(exhibit.latitude) if exhibit.latitude is not None else None,
+        "longitude": float(exhibit.longitude) if exhibit.longitude is not None else None,
         "radius": exhibit.radius,
         "thumbnail_url": exhibit.thumbnail_url,
         "original_text": original_text,
@@ -197,36 +217,12 @@ class UpdateExhibitRequest(BaseModel):
 # 6. HÀM GHI LOG VÀO DATABASE
 # =====================================================
 
-def write_log(db, task_id, message, level="INFO"):
-
-    log = PipelineLog(
-        task_id=task_id,
-        log_level=level,
-        message=message
-    )
-
-    db.add(log)
-    db.commit()
 
 
 # =====================================================
 # 7. HÀM TẠO PROCESSING STEP
 # =====================================================
 
-def create_processing_step(db, task_id, step_name):
-
-    step = ProcessingStep(
-        task_id=task_id,
-        step_name=step_name,
-        status="processing",
-        started_at=datetime.now()
-    )
-
-    db.add(step)
-    db.commit()
-    db.refresh(step)
-
-    return step
 
 
 # =====================================================
@@ -400,15 +396,14 @@ def create_new_exhibit(req: CreateExhibitRequest, db: Session = Depends(get_db))
 @app.delete("/api/v1/admin/exhibits/{code}")
 def delete_exhibit(code: str, db: Session = Depends(get_db)):
     clean_code = code.strip().upper()
-    exhibit = db.query(Exhibit).filter(
-        (Exhibit.code == clean_code) | (Exhibit.id == code.strip())
-    ).first()
+    exhibit = find_exhibit(db, code)
     
     if not exhibit:
         raise HTTPException(status_code=404, detail="Không tìm thấy hiện vật để xóa")
     
     title = exhibit.title
-    db.delete(exhibit)
+    exhibit.is_active = False
+    exhibit.is_published = False
     db.commit()
     return {"status": "deleted", "message": f"Đã xóa hiện vật {title}"}
 
@@ -418,9 +413,7 @@ def delete_exhibit(code: str, db: Session = Depends(get_db)):
 def update_exhibit_thumbnail(code: str, req: UpdateExhibitThumbnailRequest, db: Session = Depends(get_db)):
     """Cáº­p nháº­t nhanh URL áº£nh Ä‘áº¡i diá»‡n cho hiá»‡n váº­t"""
     clean_code = code.strip().upper()
-    exhibit = db.query(Exhibit).filter(
-        (Exhibit.code == clean_code) | (Exhibit.id == code.strip())
-    ).first()
+    exhibit = find_exhibit(db, code)
     
     if not exhibit:
         raise HTTPException(status_code=404, detail="KhÃ´ng tÃ¬m tháº¥y hiá»‡n váº­t")
@@ -442,9 +435,7 @@ def update_exhibit_thumbnail(code: str, req: UpdateExhibitThumbnailRequest, db: 
 def update_exhibit_full(code: str, req: UpdateExhibitRequest, db: Session = Depends(get_db)):
     """Cáº­p nháº­t thÃ´ng tin chi tiáº¿t hiá»‡n váº­t vÃ  vÄƒn báº£n gá»‘c"""
     clean_code = code.strip().upper()
-    exhibit = db.query(Exhibit).filter(
-        (Exhibit.code == clean_code) | (Exhibit.id == code.strip())
-    ).first()
+    exhibit = find_exhibit(db, code)
     
     if not exhibit:
         raise HTTPException(status_code=404, detail="KhÃ´ng tÃ¬m tháº¥y hiá»‡n váº­t")
@@ -463,17 +454,19 @@ def update_exhibit_full(code: str, req: UpdateExhibitRequest, db: Session = Depe
         exhibit.thumbnail_url = req.thumbnail_url.strip()
     
     if req.original_text is not None:
-        content_src = db.query(ContentSource).filter_by(exhibit_id=exhibit.id).first()
-        if content_src:
-            content_src.original_text = req.original_text.strip()
-        else:
-            new_source = ContentSource(
-                id=str(uuid.uuid4()),
-                exhibit_id=exhibit.id,
-                original_text=req.original_text.strip(),
-                content_version=1
-            )
-            db.add(new_source)
+        original = req.original_text.strip()
+        if not original:
+            raise HTTPException(status_code=400, detail="Narration content cannot be empty")
+        content_src = db.query(ContentSource).filter_by(exhibit_id=exhibit.id).order_by(ContentSource.content_version.desc()).first()
+        if content_src is None or content_src.original_text != original:
+            exhibit.content_version += 1
+            db.add(ContentSource(exhibit_id=exhibit.id, original_text=original,
+                content_version=exhibit.content_version))
+            db.query(Localization).filter(Localization.exhibit_id == exhibit.id).update(
+                {Localization.is_reviewed: False}, synchronize_session=False)
+            old_ids = db.query(Localization.id).filter(Localization.exhibit_id == exhibit.id)
+            db.query(AudioMedia).filter(AudioMedia.localization_id.in_(old_ids)).update(
+                {AudioMedia.status: 'outdated'}, synchronize_session=False)
 
     db.commit()
     db.refresh(exhibit)
@@ -487,7 +480,7 @@ def update_exhibit_full(code: str, req: UpdateExhibitRequest, db: Session = Depe
 # ====================================================================
 @app.get("/api/v1/exhibits")
 def get_all_exhibits(db: Session = Depends(get_db)):
-    exhibits = db.query(Exhibit).filter(Exhibit.is_active == True).order_by(Exhibit.created_at.asc()).all()
+    exhibits = db.query(Exhibit).filter(Exhibit.is_active == True, Exhibit.is_published == True).order_by(Exhibit.created_at.asc(), Exhibit.id.asc()).all()
     results = []
     for idx, ex in enumerate(exhibits, 1):
         formatted = format_exhibit_response(ex, db, idx)
@@ -500,12 +493,10 @@ def get_all_exhibits(db: Session = Depends(get_db)):
 @app.get("/api/v1/exhibits/{identifier}")
 def get_exhibit_by_code_or_id(identifier: str, db: Session = Depends(get_db)):
     clean_id = identifier.strip().upper()
-    exhibit = db.query(Exhibit).filter(
-        (Exhibit.code == clean_id) | (Exhibit.id == identifier.strip())
-    ).first()
+    exhibit = find_exhibit(db, identifier, public=True)
     
     if not exhibit:
-        exhibits = db.query(Exhibit).all()
+        exhibits = db.query(Exhibit).filter(Exhibit.is_active == True, Exhibit.is_published == True).all()
         for ex in exhibits:
             if clean_id.replace('-', '') in ex.code.upper().replace('-', ''):
                 exhibit = ex
@@ -516,15 +507,26 @@ def get_exhibit_by_code_or_id(identifier: str, db: Session = Depends(get_db)):
 
     return format_exhibit_response(exhibit, db)
 
+def _valid_cached_audio(path, source, translated, language, expected_duration=None):
+    try:
+        validate_translation(source, translated, language)
+        actual_duration = audio_duration(path)
+        return expected_duration is None or abs(actual_duration - float(expected_duration)) < 0.1
+    except (TranslationError, SpeechError):
+        return False
+
+
 @app.get("/api/v1/exhibits/{identifier}/audio")
 async def get_exhibit_audio(identifier: str, lang: str = Query("en"), db: Session = Depends(get_db)):
+    try:
+        lang = normalize_language(lang)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     clean_id = identifier.strip().upper()
-    exhibit = db.query(Exhibit).filter(
-        (Exhibit.code == clean_id) | (Exhibit.id == identifier.strip())
-    ).first()
+    exhibit = find_exhibit(db, identifier, public=True)
     
     if not exhibit:
-        exhibits = db.query(Exhibit).all()
+        exhibits = db.query(Exhibit).filter(Exhibit.is_active == True, Exhibit.is_published == True).all()
         for ex in exhibits:
             if clean_id.replace('-', '') in ex.code.upper().replace('-', ''):
                 exhibit = ex
@@ -534,12 +536,17 @@ async def get_exhibit_audio(identifier: str, lang: str = Query("en"), db: Sessio
         raise HTTPException(status_code=404, detail=f"Hiện vật '{identifier}' không tồn tại.")
 
     # Lấy văn bản gốc
-    content_src = db.query(ContentSource).filter_by(exhibit_id=exhibit.id).first()
+    content_src = db.query(ContentSource).filter_by(exhibit_id=exhibit.id).order_by(ContentSource.content_version.desc()).first()
     original_text = content_src.original_text if content_src else exhibit.title
 
-    cache_key = f"{exhibit.code}_{lang}_v{exhibit.content_version}"
-    if cache_key in TRANSLATION_CACHE:
-        return TRANSLATION_CACHE[cache_key]
+    fingerprint = hashlib.sha256(original_text.encode("utf-8")).hexdigest()[:12]
+    cache_key = f"{exhibit.code}_{lang}_v{exhibit.content_version}_{fingerprint}_tts3"
+    lock = AUDIO_LOCKS.setdefault(cache_key, asyncio.Lock())
+    async with lock:
+        return await _build_exhibit_audio(exhibit, lang, original_text, cache_key, db)
+
+
+async def _build_exhibit_audio(exhibit, lang, original_text, cache_key, db):
 
     # Kiểm tra trong Localization và AudioMedia CSDL
     loc = db.query(Localization).filter_by(
@@ -549,8 +556,16 @@ async def get_exhibit_audio(identifier: str, lang: str = Query("en"), db: Sessio
     ).first()
     
     if loc:
-        audio_rec = db.query(AudioMedia).filter_by(localization_id=loc.id).first()
-        if audio_rec and os.path.exists(audio_rec.storage_path):
+        audio_rec = db.query(AudioMedia).filter_by(localization_id=loc.id, status='ready',
+            content_version=exhibit.content_version).order_by(AudioMedia.created_at.desc()).first()
+        expected_url = f"/output/{exhibit.code}/{cache_key}.mp3"
+        matches_cache = audio_rec and (audio_rec.file_url == expected_url or (
+            audio_rec.file_url.startswith(expected_url[:-4] + '_') and audio_rec.file_url.endswith('.mp3')))
+        if (matches_cache
+                and valid_voice(lang, audio_rec.voice_code)
+                and os.path.isfile(audio_rec.storage_path)
+                and _valid_cached_audio(audio_rec.storage_path, original_text, loc.translated_text, lang,
+                    audio_rec.duration_seconds)):
             result_payload = {
                 "exhibit_code": exhibit.code,
                 "language": lang,
@@ -559,7 +574,7 @@ async def get_exhibit_audio(identifier: str, lang: str = Query("en"), db: Sessio
                 "original_text": original_text,
                 "audio_file_path": audio_rec.file_url,
                 "timestamps_json": loc.timestamps_json or [],
-                "duration_seconds": audio_rec.duration_seconds
+                "duration_seconds": float(audio_rec.duration_seconds)
             }
             TRANSLATION_CACHE[cache_key] = result_payload
             return result_payload
@@ -570,22 +585,40 @@ async def get_exhibit_audio(identifier: str, lang: str = Query("en"), db: Sessio
             translated_text = original_text
             translated_title = exhibit.title
         else:
-            translated_text = translate_text(original_text, lang)
-            translated_title = exhibit.title_en if (lang == "en" and exhibit.title_en) else translate_text(exhibit.title, lang)
+            prepared = bundled_translation(original_text, lang, exhibit.code)
+            reviewed_text = None
+            if loc and loc.is_reviewed:
+                try:
+                    reviewed_text = validate_translation(original_text, loc.translated_text, lang)
+                except TranslationError:
+                    pass
+            if reviewed_text:
+                translated_text, translated_title = reviewed_text, loc.translated_title
+            elif prepared:
+                translated_text = validate_translation(original_text, prepared['text'], lang)
+                translated_title = prepared['title']
+            else:
+                translated_text = await asyncio.to_thread(translate_text, original_text, lang)
+                translated_title = (exhibit.title_en if lang == "en" and exhibit.title_en else
+                    await asyncio.to_thread(translate_text, exhibit.title, lang))
 
-        output_dir = os.path.join(".", "output", exhibit.code)
+        output_dir = os.path.join(OUTPUT_DIR, exhibit.code)
         os.makedirs(output_dir, exist_ok=True)
         
-        audio_filename = f"{exhibit.code}_{lang}.mp3"
+        # Separate workers must never overwrite a file another request has already returned.
+        audio_filename = f"{cache_key}_{uuid.uuid4().hex}.mp3"
         full_disk_path = os.path.join(output_dir, audio_filename)
         
-        await generate_audio(translated_text, lang, full_disk_path)
-        
-        timestamps = generate_subtitle_timestamps(translated_text)
-        duration_sec = timestamps[-1]["end"] if timestamps else 30.0
+        audio = await generate_audio(translated_text, lang, full_disk_path)
+        duration_sec = audio.duration_seconds
+        timestamps = generate_subtitle_timestamps(translated_text, duration_sec)
         web_audio_url = f"/output/{exhibit.code}/{audio_filename}"
         
         # Lưu vào bảng Localization và AudioMedia trong CSDL
+        if not loc:
+            # A second worker may have created the localization while TTS was running.
+            loc = db.query(Localization).filter_by(exhibit_id=exhibit.id, language_code=lang,
+                content_version=exhibit.content_version).first()
         if not loc:
             loc = Localization(
                 exhibit_id=exhibit.id,
@@ -611,6 +644,9 @@ async def get_exhibit_audio(identifier: str, lang: str = Query("en"), db: Sessio
                 storage_path=full_disk_path,
                 duration_seconds=duration_sec,
                 bitrate_kbps=128,
+                voice_code=audio.voice_code,
+                file_size=os.path.getsize(full_disk_path),
+                content_version=exhibit.content_version,
                 status="ready"
             )
             db.add(audio_rec)
@@ -618,6 +654,10 @@ async def get_exhibit_audio(identifier: str, lang: str = Query("en"), db: Sessio
             audio_rec.file_url = web_audio_url
             audio_rec.storage_path = full_disk_path
             audio_rec.duration_seconds = duration_sec
+            audio_rec.voice_code = audio.voice_code
+            audio_rec.file_size = os.path.getsize(full_disk_path)
+            audio_rec.content_version = exhibit.content_version
+            audio_rec.status = "ready"
 
         db.commit()
 
@@ -635,6 +675,9 @@ async def get_exhibit_audio(identifier: str, lang: str = Query("en"), db: Sessio
         TRANSLATION_CACHE[cache_key] = result_payload
         return result_payload
 
+    except (TranslationError, SpeechError) as e:
+        db.rollback()
+        raise HTTPException(status_code=502, detail=str(e))
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=f"Lỗi xử lý audio/dịch thuật: {str(e)}")
@@ -659,48 +702,12 @@ async def process_translation_and_tts(payload: TranslationRequest, db: Session =
                 detail="Nội dung hiện vật không được để trống"
             )
 
-        # -------------------------------------------------
-        # KIỂM TRA TASK ID
-        # -------------------------------------------------
-
-        existing_task = db.query(PipelineTask).filter(
-            PipelineTask.task_id == payload.task_id
-        ).first()
-
-        if existing_task:
-
-            raise HTTPException(
-                status_code=409,
-                detail="Task ID đã tồn tại"
-            )
-
-        # -------------------------------------------------
-        # BƯỚC 1: TẠO TÁC VỤ AI
-        # -------------------------------------------------
-
-        task = PipelineTask(
-            task_id=payload.task_id,
-            exhibit_id=payload.exhibit_id,
-            original_text=payload.original_text,
-            status="processing"
-        )
-
-        db.add(task)
-        db.commit()
-        db.refresh(task)
-
-        write_log(
-            db,
-            payload.task_id,
-            "Bắt đầu xử lý tác vụ AI"
-        )
-
         results = []
 
         # Tạo thư mục lưu audio theo hiện vật
         output_dir = os.path.join(
             OUTPUT_DIR,
-            payload.exhibit_id
+            uuid.uuid4().hex
         )
 
         os.makedirs(output_dir, exist_ok=True)
@@ -709,20 +716,26 @@ async def process_translation_and_tts(payload: TranslationRequest, db: Session =
         # BƯỚC 2: DỊCH THUẬT VÀ TẠO AUDIO
         # -------------------------------------------------
 
-        for lang in payload.target_languages:
-            translated_text = translate_text(payload.original_text, lang)
-            audio_filename = f"{payload.exhibit_id}_{lang}.mp3"
+        for requested_lang in payload.target_languages:
+            lang = normalize_language(requested_lang)
+            prepared = bundled_translation(payload.original_text, lang)
+            translated_text = (prepared['text'] if prepared else
+                await asyncio.to_thread(translate_text, payload.original_text, lang))
+            fingerprint = hashlib.sha256(translated_text.encode("utf-8")).hexdigest()[:16]
+            audio_filename = f"{lang}_{fingerprint}_tts3.mp3"
             full_disk_path = os.path.join(output_dir, audio_filename)
             
-            await generate_audio(translated_text, lang, full_disk_path)
+            audio = await generate_audio(translated_text, lang, full_disk_path)
             
-            web_audio_url = f"/output/{payload.exhibit_id}/{audio_filename}"
-            timestamps = generate_subtitle_timestamps(translated_text)
+            web_audio_url = f"/output/{os.path.basename(output_dir)}/{audio_filename}"
+            timestamps = generate_subtitle_timestamps(translated_text, audio.duration_seconds)
             
             results.append({
                 "language": lang,
                 "translated_text": translated_text,
                 "audio_file_path": web_audio_url,
+                "duration_seconds": audio.duration_seconds,
+                "voice_code": audio.voice_code,
                 "timestamps_json": timestamps
             })
 
@@ -732,6 +745,12 @@ async def process_translation_and_tts(payload: TranslationRequest, db: Session =
             "status": "COMPLETED",
             "results": results
         }
+    except HTTPException:
+        raise
+    except (TranslationError, SpeechError) as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Lỗi xử lý AI: {str(e)}")
 
@@ -887,7 +906,7 @@ def get_database_overview(db: Session = Depends(get_db)):
         columns = [
             {
                 "name": col.name,
-                "type": str(col.type),
+                "type": str(col.type.compile(dialect=db.get_bind().dialect)),
                 "primary_key": col.primary_key,
                 "nullable": col.nullable
             }
@@ -904,6 +923,8 @@ def get_database_overview(db: Session = Depends(get_db)):
                     val = val.strftime("%Y-%m-%d %H:%M:%S")
                 elif isinstance(val, (dict, list)):
                     val = json.dumps(val, ensure_ascii=False)
+                elif isinstance(val, Decimal):
+                    val = float(val)
                 row_dict[col.name] = val
             rows_data.append(row_dict)
 
@@ -920,7 +941,8 @@ def get_database_overview(db: Session = Depends(get_db)):
     return {
         "status": "ok",
         "total_tables": len(overview),
-        "database_type": "SQLite / PostgreSQL (Dual DB Support)",
+        "database_type": "Microsoft SQL Server",
+        "database_name": SQLSERVER_DATABASE,
         "tables": overview
     }
 

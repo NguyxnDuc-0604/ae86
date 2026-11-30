@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import {
   QrCode, Headphones, Sparkles, MapPin, Calendar, ExternalLink,
@@ -7,8 +7,9 @@ import {
 import QRScanner from '../components/QRScanner'
 import LanguageSelector, { LANGUAGES } from '../components/LanguageSelector'
 import AudioPlayer from '../components/AudioPlayer'
-import { fetchExhibits, fetchExhibitById, processAudio } from '../api/pipelineApi'
+import { fetchExhibits, fetchExhibitById, fetchExhibitAudio, processAudio } from '../api/pipelineApi'
 import './QRScanPage.css'
+import { exhibitIdentifier } from '../utils/qr'
 
 export default function QRScanPage() {
   const [searchParams, setSearchParams] = useSearchParams()
@@ -20,6 +21,8 @@ export default function QRScanPage() {
   const [translationResult, setTranslationResult] = useState(null)
   const [error, setError] = useState(null)
   const [availableExhibits, setAvailableExhibits] = useState([])
+  const loadedParam = useRef(null)
+  const exhibitRequest = useRef(null)
 
   // Lấy danh sách hiện vật mẫu
   useEffect(() => {
@@ -31,7 +34,7 @@ export default function QRScanPage() {
   // Nếu URL có ?id=EX-01 thì tự động nạp hiện vật đó
   useEffect(() => {
     const exhibitParam = searchParams.get('id') || searchParams.get('exhibit')
-    if (exhibitParam) {
+    if (exhibitParam && loadedParam.current !== exhibitParam) {
       handleExhibitSelected(exhibitParam)
     }
   }, [searchParams])
@@ -42,18 +45,7 @@ export default function QRScanPage() {
     const text = rawQrText.trim()
 
     // 1. Kiểm tra nếu là URL có param ?id= hoặc ?exhibit=
-    let exhibitId = null
-    try {
-      if (text.startsWith('http://') || text.startsWith('https://')) {
-        const url = new URL(text)
-        exhibitId = url.searchParams.get('id') || url.searchParams.get('exhibit')
-      }
-    } catch (e) {}
-
-    // 2. Nếu là format ID trực tiếp như EX-01, EX-02...
-    if (!exhibitId && /^EX-\d+/i.test(text)) {
-      exhibitId = text.toUpperCase()
-    }
+    const exhibitId = exhibitIdentifier(text, availableExhibits)
 
     if (exhibitId) {
       await handleExhibitSelected(exhibitId)
@@ -65,29 +57,28 @@ export default function QRScanPage() {
 
   // Nạp thông tin hiện vật từ ID và tự động dịch
   const handleExhibitSelected = async (id) => {
+    loadedParam.current = id
+    exhibitRequest.current?.abort()
+    const controller = new AbortController()
+    exhibitRequest.current = controller
     setError(null)
     setIsProcessing(true)
     setTranslationResult(null)
+    setCurrentExhibit(null)
     setProcessStep('Đang tìm thông tin hiện vật...')
 
     try {
-      const exhibit = await fetchExhibitById(id)
-      setCurrentExhibit(exhibit)
+      const exhibit = await fetchExhibitById(id, { signal: controller.signal })
+      if (controller.signal.aborted) return
+      setCurrentExhibit({ ...exhibit, name: exhibit.title, image_url: exhibit.thumbnail_url })
 
       // Cập nhật URL mà không reload trang
       setSearchParams({ id: exhibit.id }, { replace: true })
 
-      // Tự động dịch và sinh giọng thuyết minh
-      setProcessStep(`Dịch sang ${LANGUAGES.find((l) => l.code === selectedLang)?.nativeName || selectedLang}...`)
-      const pipelineData = await processAudio(exhibit.original_text, [selectedLang], exhibit.id)
-
-      if (pipelineData.results && pipelineData.results.length > 0) {
-        setTranslationResult(pipelineData.results[0])
-      }
     } catch (err) {
+      if (controller.signal.aborted) return
       console.error(err)
       setError(err.message || 'Không thể xử lý hiện vật này.')
-    } finally {
       setIsProcessing(false)
       setProcessStep('')
     }
@@ -95,6 +86,7 @@ export default function QRScanPage() {
 
   // Quét trúng đoạn văn bản tự do
   const handleCustomTextScan = async (text) => {
+    exhibitRequest.current?.abort()
     setError(null)
     setIsProcessing(true)
     setTranslationResult(null)
@@ -106,40 +98,36 @@ export default function QRScanPage() {
       image_url: null,
     })
 
-    try {
-      setProcessStep('Đang xử lý dịch thuật & sinh giọng đọc AI...')
-      const pipelineData = await processAudio(text, [selectedLang], 'QR-CUSTOM')
-      if (pipelineData.results && pipelineData.results.length > 0) {
-        setTranslationResult(pipelineData.results[0])
-      }
-    } catch (err) {
-      setError(err.message || 'Lỗi xử lý văn bản từ mã QR.')
-    } finally {
-      setIsProcessing(false)
-      setProcessStep('')
-    }
   }
 
   // Đổi ngôn ngữ đích -> tự động dịch lại nếu đang xem hiện vật
-  const handleLanguageChange = async (newLang) => {
+  const handleLanguageChange = (newLang) => {
+    setTranslationResult(null)
     setSelectedLang(newLang)
-    if (currentExhibit) {
-      setIsProcessing(true)
-      setError(null)
-      setProcessStep(`Đang dịch sang ${LANGUAGES.find((l) => l.code === newLang)?.nativeName || newLang}...`)
-      try {
-        const pipelineData = await processAudio(currentExhibit.original_text, [newLang], currentExhibit.id)
-        if (pipelineData.results && pipelineData.results.length > 0) {
-          setTranslationResult(pipelineData.results[0])
-        }
-      } catch (err) {
-        setError(err.message || 'Lỗi khi dịch ngôn ngữ mới.')
-      } finally {
-        setIsProcessing(false)
-        setProcessStep('')
-      }
-    }
   }
+
+  useEffect(() => {
+    if (!currentExhibit) return
+    const controller = new AbortController()
+    setTranslationResult(null)
+    setError(null)
+    setIsProcessing(true)
+    setProcessStep(`Đang tải thuyết minh ${LANGUAGES.find(l => l.code === selectedLang)?.nativeName}…`)
+    const options = { signal: controller.signal }
+    const request = currentExhibit.code
+      ? fetchExhibitAudio(currentExhibit.code, selectedLang, options)
+      : processAudio(currentExhibit.original_text, [selectedLang], currentExhibit.id, options)
+    request.then(data => {
+      if (!controller.signal.aborted) setTranslationResult(data.results ? data.results[0] : data)
+    }).catch(err => {
+      if (!controller.signal.aborted) setError(err.message || 'Không tải được thuyết minh.')
+    }).finally(() => {
+      if (!controller.signal.aborted) { setIsProcessing(false); setProcessStep('') }
+    })
+    return () => controller.abort()
+  }, [currentExhibit, selectedLang])
+
+  useEffect(() => () => exhibitRequest.current?.abort(), [])
 
   return (
     <main className="qr-scan-page">

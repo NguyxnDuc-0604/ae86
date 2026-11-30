@@ -1,0 +1,57 @@
+name: war-remnants-voice
+
+services:
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    restart: unless-stopped
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Express
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:?Set MSSQL_SA_PASSWORD in .env.production}
+    volumes:
+      - museum-db:/var/opt/mssql
+    healthcheck:
+      test: [CMD-SHELL, 'SQLCMDPASSWORD="$$MSSQL_SA_PASSWORD" /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -Q "SELECT 1" -b -o /dev/null']
+      interval: 10s
+      timeout: 8s
+      retries: 20
+      start_period: 30s
+
+  ai-pipeline-service:
+    image: ghcr.io/${REGISTRY_OWNER:?Set REGISTRY_OWNER}/museum-ai:${IMAGE_TAG:?Set IMAGE_TAG}
+    restart: unless-stopped
+    environment:
+      SQLSERVER_SERVER: mssql,1433
+      SQLSERVER_DATABASE: WarRemnantsVoice
+      SQLSERVER_USERNAME: sa
+      SQLSERVER_PASSWORD: ${MSSQL_SA_PASSWORD:?Set MSSQL_SA_PASSWORD in .env.production}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env.production}
+    volumes:
+      - museum-audio:/app/output
+    depends_on:
+      mssql:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/', timeout=5)"]
+      interval: 10s
+      timeout: 6s
+      retries: 12
+      start_period: 20s
+
+  frontend:
+    image: ghcr.io/${REGISTRY_OWNER:?Set REGISTRY_OWNER}/museum-frontend:${IMAGE_TAG:?Set IMAGE_TAG}
+    restart: unless-stopped
+    ports:
+      - "${WEB_PORT:-8080}:80"
+    depends_on:
+      ai-pipeline-service:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, wget, -q, --spider, http://127.0.0.1/health]
+      interval: 10s
+      timeout: 6s
+      retries: 12
+
+volumes:
+  museum-db:
+  museum-audio:

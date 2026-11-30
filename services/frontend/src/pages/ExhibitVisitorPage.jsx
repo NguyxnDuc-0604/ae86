@@ -7,6 +7,7 @@ import {
 import { fetchExhibitByCode, fetchExhibitAudio, reportListeningMetric, sendHeartbeat } from '../api/pipelineApi'
 import { LANGUAGES } from '../components/LanguageSelector'
 import './ExhibitVisitorPage.css'
+import { audioUrl, savedLanguage } from '../utils/audio'
 
 export default function ExhibitVisitorPage() {
   const { code } = useParams()
@@ -14,7 +15,8 @@ export default function ExhibitVisitorPage() {
 
   // Lấy ngôn ngữ lưu trước đó từ localStorage (BR-07, FR-07)
   const [selectedLang, setSelectedLang] = useState(() => {
-    return localStorage.getItem('war_remnants_lang') || 'en'
+    const saved = localStorage.getItem('war_remnants_lang')
+    return savedLanguage(saved, LANGUAGES)
   })
 
   const [exhibit, setExhibit] = useState(null)
@@ -23,6 +25,7 @@ export default function ExhibitVisitorPage() {
   const [audioLoading, setAudioLoading] = useState(false)
   const [error, setError] = useState(null)
   const [audioError, setAudioError] = useState(null)
+  const [audioAttempt, setAudioAttempt] = useState(0)
 
   // Audio player state
   const audioRef = useRef(null)
@@ -70,6 +73,9 @@ export default function ExhibitVisitorPage() {
     setLoading(true)
     setError(null)
     setIsPlaying(false)
+    audioRef.current?.pause()
+    setExhibit(null)
+    setAudioData(null)
 
     fetchExhibitByCode(code)
       .then((data) => {
@@ -93,32 +99,43 @@ export default function ExhibitVisitorPage() {
   useEffect(() => {
     if (!exhibit) return
     let isMounted = true
+    const controller = new AbortController()
     setAudioLoading(true)
+    if (audioRef.current) audioRef.current.pause()
+    setAudioData(null)
     setAudioError(null)
     setIsPlaying(false)
     setCurrentTime(0)
+    setDuration(0)
+    setCurrentSentenceId(0)
 
     // Lưu ngôn ngữ vào localStorage để các lần quét sau tự động nhớ (FR-07)
     localStorage.setItem('war_remnants_lang', selectedLang)
 
-    fetchExhibitAudio(exhibit.code, selectedLang)
+    fetchExhibitAudio(exhibit.code, selectedLang, { signal: controller.signal })
       .then((data) => {
         if (!isMounted) return
         setAudioData(data)
         setAudioLoading(false)
-        if (audioRef.current) {
-          audioRef.current.load()
-        }
+        setDuration(data.duration_seconds || 0)
       })
       .catch((err) => {
-        if (!isMounted) return
+        if (!isMounted || err.name === 'AbortError') return
         console.error('Lỗi tải audio:', err)
         setAudioLoading(false)
-        setAudioError('Không thể tải giọng đọc AI. Hãy đảm bảo Backend (start_backend.bat) đang chạy.')
+        setAudioError(err.message || 'Không thể tải giọng đọc AI. Kiểm tra kết nối Internet và thử lại.')
       })
 
-    return () => { isMounted = false }
-  }, [exhibit, selectedLang])
+    return () => {
+      isMounted = false
+      controller.abort()
+      audioRef.current?.pause()
+    }
+  }, [exhibit, selectedLang, audioAttempt])
+
+  useEffect(() => {
+    if (audioRef.current) audioRef.current.playbackRate = playbackRate
+  }, [audioData, playbackRate])
 
   // 3. Quản lý phát âm thanh & cập nhật vị trí phụ đề thời gian thực (FR-16)
   useEffect(() => {
@@ -189,15 +206,19 @@ export default function ExhibitVisitorPage() {
       audio.pause()
       setIsPlaying(false)
     } else {
+      if (audioLoading || !audioData?.audio_file_path) return
       if (!audio.src && audioData?.audio_file_path) {
         audio.src = audioData.audio_file_path
         audio.load()
       }
       audio.play().then(() => {
+        if (audio !== audioRef.current) { audio.pause(); return }
         setIsPlaying(true)
+        setAudioError(null)
       }).catch((e) => {
+        if (audio !== audioRef.current || e.name === 'AbortError') return
         console.warn('Lỗi autoplay:', e)
-        setAudioError('Không thể phát âm thanh: Vui lòng kiểm tra xem Backend (start_backend.bat) đã chạy chưa.')
+        setAudioError('Không thể phát tệp âm thanh. Hãy tải lại trang và thử lại.')
       })
     }
   }
@@ -214,7 +235,7 @@ export default function ExhibitVisitorPage() {
   // Chạm vào một câu trong phụ đề để tua thẳng đến câu đó
   const jumpToSentence = (startTime) => {
     const audio = audioRef.current
-    if (!audio) return
+    if (!audio || !audioData || !Number.isFinite(duration) || duration <= 0) return
     audio.currentTime = startTime
     setCurrentTime(startTime)
     if (!isPlaying) {
@@ -282,6 +303,8 @@ export default function ExhibitVisitorPage() {
           <div className="error-box glass-card animate-fade-in-up" style={{ padding: '10px 14px' }}>
             <AlertCircle size={18} style={{ color: 'var(--color-error)', flexShrink: 0 }} />
             <span className="text-xs" style={{ color: '#fca5a5' }}>{audioError}</span>
+            <button type="button" className="btn btn-secondary btn-sm"
+              onClick={() => setAudioAttempt(attempt => attempt + 1)}>Thử lại</button>
           </div>
         )}
 
@@ -317,7 +340,13 @@ export default function ExhibitVisitorPage() {
                 key={lang.code}
                 type="button"
                 className={`visitor-lang-pill ${selectedLang === lang.code ? 'active' : ''}`}
-                onClick={() => setSelectedLang(lang.code)}
+                onClick={() => {
+                  if (selectedLang === lang.code) return
+                  audioRef.current?.pause()
+                  setAudioData(null)
+                  setIsPlaying(false)
+                  setSelectedLang(lang.code)
+                }}
               >
                 <span className="visitor-lang-flag">{lang.flag}</span>
                 <span className="visitor-lang-name">{lang.nativeName}</span>
@@ -333,7 +362,7 @@ export default function ExhibitVisitorPage() {
               type="button"
               className="btn btn-primary btn-lg visitor-big-play-btn"
               onClick={togglePlay}
-              disabled={audioLoading}
+              disabled={audioLoading || !audioData?.audio_file_path}
             >
               {audioLoading ? (
                 <>
@@ -356,8 +385,15 @@ export default function ExhibitVisitorPage() {
         {/* Trình phát âm thanh phân đoạn & Điều khiển (FR-15, FR-17) */}
         <div className="visitor-player-card glass-card">
           <audio
+            key={`${exhibit.code}:${selectedLang}:${audioAttempt}`}
             ref={audioRef}
-            src={audioData?.audio_file_path}
+            src={audioUrl(audioData?.audio_file_path)}
+            onPlay={() => setIsPlaying(true)}
+            onPause={() => setIsPlaying(false)}
+            onError={() => {
+              if (audioData?.audio_file_path) setAudioError('Không tải được tệp âm thanh. Nhấn Thử lại để tải lại.')
+              setIsPlaying(false)
+            }}
             preload="auto"
           />
 
@@ -375,6 +411,7 @@ export default function ExhibitVisitorPage() {
                 setCurrentTime(val)
               }}
               className="visitor-progress-bar"
+              disabled={!audioData || !duration}
             />
             <span className="visitor-time">{formatTime(duration)}</span>
           </div>
@@ -411,7 +448,7 @@ export default function ExhibitVisitorPage() {
                 type="button"
                 className="visitor-play-circle-btn"
                 onClick={togglePlay}
-                disabled={audioLoading}
+                disabled={audioLoading || !audioData?.audio_file_path}
               >
                 {audioLoading ? (
                   <span className="spinner" />
@@ -483,7 +520,7 @@ export default function ExhibitVisitorPage() {
               </div>
             ) : (
               <p className="visitor-plain-text">
-                {audioData?.translated_text || exhibit.original_text}
+                {audioData?.translated_text || (audioLoading ? 'Đang tải bản dịch và âm thanh…' : 'Chưa tải được bản dịch cho ngôn ngữ này.')}
               </p>
             )}
           </div>

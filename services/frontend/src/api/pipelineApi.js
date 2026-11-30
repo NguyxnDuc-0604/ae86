@@ -14,8 +14,8 @@ export async function fetchExhibits() {
 /**
  * Lấy chi tiết một hiện vật theo mã code (UH1-BELL, T54-390, EX-01...)
  */
-export async function fetchExhibitByCode(identifier) {
-  const response = await fetch(`${API_BASE}/exhibits/${encodeURIComponent(identifier)}`)
+export async function fetchExhibitByCode(identifier, options = {}) {
+  const response = await fetch(`${API_BASE}/exhibits/${encodeURIComponent(identifier)}`, options)
   if (!response.ok) {
     const errorData = await response.json().catch(() => ({}))
     throw new Error(errorData.detail || `Không tìm thấy hiện vật '${identifier}'`)
@@ -26,8 +26,8 @@ export async function fetchExhibitByCode(identifier) {
 /**
  * Lấy bản dịch, file audio MP3 và mốc thời gian phụ đề JSON cho một hiện vật
  */
-export async function fetchExhibitAudio(identifier, lang = 'en') {
-  const response = await fetch(`${API_BASE}/exhibits/${encodeURIComponent(identifier)}/audio?lang=${encodeURIComponent(lang)}`)
+export async function fetchExhibitAudio(identifier, lang = 'en', options = {}) {
+  const response = await fetch(`${API_BASE}/exhibits/${encodeURIComponent(identifier)}/audio?lang=${encodeURIComponent(lang)}`, options)
   if (!response.ok) {
     const errorData = await response.json().catch(() => ({}))
     throw new Error(errorData.detail || `Lỗi tải âm thanh thuyết minh (${response.status})`)
@@ -154,7 +154,7 @@ export async function deleteExhibit(code) {
 /**
  * Gọi AI Pipeline tự do: Dịch văn bản + Sinh audio
  */
-export async function processAudio(text, languages, exhibitId = null) {
+export async function processAudio(text, languages, exhibitId = null, options = {}) {
   const timestamp = Date.now()
 
   const payload = {
@@ -165,6 +165,7 @@ export async function processAudio(text, languages, exhibitId = null) {
   }
 
   const response = await fetch(`${API_BASE}/process-audio`, {
+    ...options,
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),

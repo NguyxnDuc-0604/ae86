@@ -1,276 +1,134 @@
-name: 🚀 CD — Deploy WarRemnantsVoice Microservices
-
-# =========================================================
-# CONTINUOUS DEPLOYMENT — War Remnants Voice (Group 3)
-# =========================================================
-# Trigger: Push lên nhánh main hoặc release tag
-# Strategy:
-#   1. Build 6 Docker images, push lên GitHub Container Registry (ghcr.io)
-#   2. SSH vào VPS, pull images mới, restart containers
-#
-# Secrets cần cấu hình trong GitHub → Settings → Secrets:
-#   SERVER_HOST      : IP hoặc domain của VPS deploy (vd: 103.1.2.3)
-#   SERVER_USER      : Username SSH trên VPS (vd: ubuntu, root)
-#   SERVER_SSH_KEY   : Private key SSH (nội dung file ~/.ssh/id_rsa)
-#   SERVER_DEPLOY_PATH: Đường dẫn thư mục project trên VPS (vd: /home/ubuntu/war-remnants-voice)
-#   DB_PASSWORD      : Password PostgreSQL production
-#   MINIO_SECRET_KEY : MinIO secret key production
-# =========================================================
+﻿name: CD - Build and Deploy WarRemnantsVoice
 
 on:
   push:
     branches: [main]
-  release:
-    types: [published]
-  workflow_dispatch: # Cho phép trigger thủ công từ GitHub UI
+  workflow_dispatch:
 
-env:
-  REGISTRY: ghcr.io
-  IMAGE_PREFIX: ghcr.io/${{ github.repository_owner }}/museum
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  # ===========================================================
-  # JOB 1: Build & Push tất cả Docker images lên ghcr.io
-  # ===========================================================
+  verify:
+    name: Verify before publishing
+    uses: ./.github/workflows/ci.yml
+
   build-and-push:
-    name: 🔨 Build & Push Docker Images
+    name: Build and push ${{ matrix.service }}
     runs-on: ubuntu-latest
+    needs: verify
     permissions:
       contents: read
-      packages: write # Cần để push lên ghcr.io
-
+      packages: write
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - service: gateway-service
-            image_name: museum-gateway
-            context: ./services/gateway-service
-          - service: exhibit-service
-            image_name: museum-exhibit
-            context: ./services/exhibit-service
-          - service: analytics-service
-            image_name: museum-analytics
-            context: ./services/analytics-service
           - service: ai-pipeline-service
-            image_name: museum-ai
-            context: ./services/ai-pipeline-service
-          - service: streaming-service
-            image_name: museum-streaming
-            context: ./services/streaming-service
+            image: museum-ai
           - service: frontend
-            image_name: museum-frontend
-            context: ./services/frontend
-
+            image: museum-frontend
     steps:
-      - name: 📥 Checkout source code
-        uses: actions/checkout@v4
-
-      - name: 🔧 Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: 🔑 Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+      - uses: actions/checkout@v4
+      - name: Normalize registry owner
+        id: registry
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: echo "owner=${OWNER,,}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
         with:
-          registry: ${{ env.REGISTRY }}
+          registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      # Tạo tags: latest + commit SHA (để rollback được)
-      - name: 🏷️ Extract metadata for ${{ matrix.service }}
+      - uses: docker/metadata-action@v5
         id: meta
-        uses: docker/metadata-action@v5
         with:
-          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ matrix.image_name }}
+          images: ghcr.io/${{ steps.registry.outputs.owner }}/${{ matrix.image }}
           tags: |
+            type=sha,prefix=sha-,format=long
             type=raw,value=latest,enable={{is_default_branch}}
-            type=sha,prefix=sha-,format=short
-            type=ref,event=tag
-
-      - name: 🐳 Build and push ${{ matrix.service }}
-        uses: docker/build-push-action@v5
+      - uses: docker/build-push-action@v6
         with:
-          context: ${{ matrix.context }}
+          context: ./services/${{ matrix.service }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ matrix.service }}
           cache-to: type=gha,mode=max,scope=${{ matrix.service }}
 
-  # ===========================================================
-  # JOB 2: Deploy lên VPS qua SSH
-  # ===========================================================
   deploy:
-    name: 🌐 Deploy to Production Server
+    name: Deploy configured VPS
+    needs: build-and-push
+    # Building images needs no VPS. Enable this only after setting the documented secrets.
+    if: vars.DEPLOY_ENABLED == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    needs: build-and-push # Chỉ chạy sau khi build xong
-    environment: production # Thêm approval gate nếu cần
+    environment: production
     permissions:
       contents: read
       packages: read
-
+    env:
+      SERVER_HOST: ${{ secrets.SERVER_HOST }}
+      SERVER_USER: ${{ secrets.SERVER_USER }}
+      SERVER_DEPLOY_PATH: ${{ secrets.SERVER_DEPLOY_PATH }}
+      SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+      SERVER_KNOWN_HOSTS: ${{ secrets.SERVER_KNOWN_HOSTS }}
+      REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REGISTRY_USER: ${{ github.actor }}
+      REGISTRY_OWNER: ${{ github.repository_owner }}
+      IMAGE_TAG: sha-${{ github.sha }}
     steps:
-      - name: 📥 Checkout source code
-        uses: actions/checkout@v4
-
-      - name: 🔑 Setup SSH Key
+      - uses: actions/checkout@v4
+      - name: Validate deployment settings
+        shell: bash
         run: |
-          mkdir -p ~/.ssh
-          echo "${{ secrets.SERVER_SSH_KEY }}" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          ssh-keyscan -H ${{ secrets.SERVER_HOST }} >> ~/.ssh/known_hosts
-
-      # Tạo file .env production trên VPS (bảo mật, không commit vào git)
-      - name: 📝 Create production .env on server
-        run: |
-          ssh -i ~/.ssh/deploy_key ${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }} << 'EOF'
-            cat > ${{ secrets.SERVER_DEPLOY_PATH }}/.env.production << ENV
-          POSTGRES_USER=postgres
-          POSTGRES_PASSWORD=${{ secrets.DB_PASSWORD }}
-          POSTGRES_DB=museum_db
-          EXHIBIT_DATABASE_URL=postgresql+psycopg2://postgres:${{ secrets.DB_PASSWORD }}@postgres:5432/museum_db
-          ANALYTICS_DATABASE_URL=postgresql+psycopg2://postgres:${{ secrets.DB_PASSWORD }}@postgres:5432/museum_db
-          MINIO_ROOT_USER=minioadmin
-          MINIO_ROOT_PASSWORD=${{ secrets.MINIO_SECRET_KEY }}
-          VITE_API_TARGET=http://gateway-service:8000
-          GITHUB_ACTOR=${{ github.actor }}
-          IMAGE_TAG=sha-${{ github.sha }}
-          ENV
-          EOF
-
-      # Cập nhật docker-compose.prod.yml với image tags mới
-      - name: 🚀 Deploy microservices via SSH
-        run: |
-          ssh -i ~/.ssh/deploy_key ${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }} << 'DEPLOY'
-            set -e  # Dừng ngay nếu có lỗi
-            
-            cd ${{ secrets.SERVER_DEPLOY_PATH }}
-            
-            echo "📦 Pulling latest code..."
-            git fetch origin main
-            git reset --hard origin/main
-            
-            echo "🔑 Login to GitHub Container Registry..."
-            echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
-            
-            echo "📥 Pulling new Docker images..."
-            export IMAGE_OWNER="${{ github.repository_owner }}"
-            export IMAGE_TAG="sha-$(echo ${{ github.sha }} | cut -c1-7)"
-            
-            docker pull ghcr.io/${IMAGE_OWNER}/museum-gateway:${IMAGE_TAG}
-            docker pull ghcr.io/${IMAGE_OWNER}/museum-exhibit:${IMAGE_TAG}
-            docker pull ghcr.io/${IMAGE_OWNER}/museum-analytics:${IMAGE_TAG}
-            docker pull ghcr.io/${IMAGE_OWNER}/museum-ai:${IMAGE_TAG}
-            docker pull ghcr.io/${IMAGE_OWNER}/museum-streaming:${IMAGE_TAG}
-            docker pull ghcr.io/${IMAGE_OWNER}/museum-frontend:${IMAGE_TAG}
-            
-            echo "🔄 Restarting services (zero-downtime rolling update)..."
-            # Restart từng service một, không dừng toàn bộ hệ thống
-            docker compose --env-file .env.production pull
-            
-            # Restart infrastructure services nếu cần (ít khi thay đổi)
-            # docker compose --env-file .env.production up -d postgres rabbitmq minio
-            
-            # Rolling restart các app services
-            docker compose --env-file .env.production up -d --no-deps exhibit-service
-            docker compose --env-file .env.production up -d --no-deps analytics-service
-            docker compose --env-file .env.production up -d --no-deps ai-pipeline-service
-            docker compose --env-file .env.production up -d --no-deps streaming-service
-            docker compose --env-file .env.production up -d --no-deps gateway-service
-            docker compose --env-file .env.production up -d --no-deps frontend
-            
-            echo "🧹 Cleanup old images..."
-            docker image prune -f --filter "until=24h"
-            
-            echo "✅ Deploy completed!"
-          DEPLOY
-
-      # ===========================================================
-      # Health Check sau deploy
-      # ===========================================================
-      - name: 🏥 Health Check — Verify deployment
-        run: |
-          echo "⏳ Waiting 30s for services to start..."
-          sleep 30
-
-          # Kiểm tra Gateway health endpoint
-          HEALTH_URL="http://${{ secrets.SERVER_HOST }}:8000/health"
-
-          for i in 1 2 3 4 5; do
-            echo "Attempt $i: Checking $HEALTH_URL"
-            HTTP_STATUS=$(curl -s -o /tmp/health_response.json -w "%{http_code}" "$HEALTH_URL" || echo "000")
-            
-            if [ "$HTTP_STATUS" = "200" ]; then
-              echo "✅ Gateway is UP!"
-              cat /tmp/health_response.json
-              break
-            else
-              echo "⚠️ Got HTTP $HTTP_STATUS, retrying in 15s..."
-              sleep 15
-            fi
-            
-            if [ $i -eq 5 ]; then
-              echo "❌ Health check failed after 5 attempts!"
+          set -euo pipefail
+          for key in SERVER_HOST SERVER_USER SERVER_DEPLOY_PATH SERVER_SSH_KEY SERVER_KNOWN_HOSTS; do
+            if [ -z "${!key}" ]; then
+              echo "::error::Missing deployment secret: $key"
               exit 1
             fi
           done
-
-      # ===========================================================
-      # Thông báo kết quả (Slack/Discord/Email — tùy chọn)
-      # ===========================================================
-      - name: 📣 Notify deploy success
-        if: success()
+          [[ "$SERVER_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]
+          [[ "$SERVER_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          [[ "$SERVER_DEPLOY_PATH" =~ ^/[-a-zA-Z0-9_/]+$ ]]
+          [[ "$SERVER_DEPLOY_PATH" != / ]]
+      - name: Set up SSH
+        shell: bash
         run: |
-          echo "🎉 Deploy SUCCESSFUL!"
-          echo "Commit: ${{ github.sha }}"
-          echo "Branch: ${{ github.ref_name }}"
-          echo "By: ${{ github.actor }}"
-          # Thêm webhook Slack/Discord ở đây nếu cần:
-          # curl -X POST ${{ secrets.SLACK_WEBHOOK }} \
-          #   -H 'Content-type: application/json' \
-          #   --data '{"text":"✅ Deploy thành công: ${{ github.sha }}"}'
-
-      - name: 🚨 Notify deploy failure
-        if: failure()
-        run: |
-          echo "💥 Deploy FAILED for commit ${{ github.sha }}"
-          # Thêm alert ở đây nếu cần
-
-  # ===========================================================
-  # JOB 3: Rollback tự động nếu health check thất bại
-  # ===========================================================
-  rollback:
-    name: ⏪ Auto Rollback on Failure
-    runs-on: ubuntu-latest
-    needs: deploy
-    if: failure() # Chỉ chạy nếu deploy job thất bại
-
-    steps:
-      - name: 🔑 Setup SSH Key
-        run: |
-          mkdir -p ~/.ssh
-          echo "${{ secrets.SERVER_SSH_KEY }}" > ~/.ssh/deploy_key
+          set -euo pipefail
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SERVER_SSH_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
-          ssh-keyscan -H ${{ secrets.SERVER_HOST }} >> ~/.ssh/known_hosts
-
-      - name: ⏪ Rollback to previous version
+          printf '%s\n' "$SERVER_KNOWN_HOSTS" > ~/.ssh/known_hosts
+      - name: Upload compose and deploy script
+        shell: bash
         run: |
-          ssh -i ~/.ssh/deploy_key ${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }} << 'ROLLBACK'
-            cd ${{ secrets.SERVER_DEPLOY_PATH }}
-            
-            echo "⏪ Rolling back to previous commit..."
-            git log --oneline -5
-            
-            # Quay lại commit trước
-            PREVIOUS_COMMIT=$(git log --format="%H" -n 2 | tail -1)
-            git reset --hard $PREVIOUS_COMMIT
-            
-            # Restart với images cũ (dùng :latest của lần trước)
-            docker compose --env-file .env.production up -d
-            
-            echo "✅ Rollback completed to: $PREVIOUS_COMMIT"
-          ROLLBACK
-
-      - name: 🚨 Alert rollback triggered
+          set -euo pipefail
+          ssh -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            "$SERVER_USER@$SERVER_HOST" "mkdir -p '$SERVER_DEPLOY_PATH'"
+          scp -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            docker-compose.prod.yml scripts/deploy.sh \
+            "$SERVER_USER@$SERVER_HOST:$SERVER_DEPLOY_PATH/"
+      - name: Log VPS in to GHCR
+        shell: bash
         run: |
-          echo "⚠️ ROLLBACK triggered for commit ${{ github.sha }}"
-          echo "System rolled back to previous stable version."
+          set -euo pipefail
+          printf '%s' "$REGISTRY_TOKEN" | ssh -i ~/.ssh/deploy_key \
+            -o BatchMode=yes -o StrictHostKeyChecking=yes "$SERVER_USER@$SERVER_HOST" \
+            "docker login ghcr.io -u '$REGISTRY_USER' --password-stdin"
+      - name: Deploy and roll back if health checks fail
+        shell: bash
+        run: |
+          set -euo pipefail
+          owner="${REGISTRY_OWNER,,}"
+          ssh -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            "$SERVER_USER@$SERVER_HOST" \
+            "bash '$SERVER_DEPLOY_PATH/deploy.sh' '$SERVER_DEPLOY_PATH' '$owner' '$IMAGE_TAG'"
+      - name: Remove temporary SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key

@@ -1,6 +1,13 @@
 # Environment & Secret files
 .env
 .env.local
+.env.*
+!.env.production.example
+!.env.example
+.deployed-image-tag
+.tools/
+.models/
+database/backups/
 *.pem
 *.key
 
@@ -39,6 +46,7 @@ minio-data/
 postgres-data/
 *.log
 *.mp3
+services/ai-pipeline-service/output/language-check/
 *.db
 *.sqlite
 *.sqlite3

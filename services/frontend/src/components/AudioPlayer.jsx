@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect } from 'react'
 import { Play, Pause, Volume2, Download, RotateCcw } from 'lucide-react'
 import './AudioPlayer.css'
+import { audioUrl } from '../utils/audio'
 
 /**
  * AudioPlayer — trình phát audio với UI tùy chỉnh đẹp
@@ -13,12 +14,18 @@ export default function AudioPlayer({ src, language, langLabel }) {
   const [duration, setDuration] = useState(0)
   const [currentTime, setCurrentTime] = useState(0)
   const [volume, setVolume] = useState(1)
+  const [error, setError] = useState(null)
+  const source = audioUrl(src)
 
   // Reset khi src thay đổi
   useEffect(() => {
     setIsPlaying(false)
     setProgress(0)
     setCurrentTime(0)
+    setDuration(0)
+    setError(null)
+    const audio = audioRef.current
+    return () => { audio?.pause() }
   }, [src])
 
   const togglePlay = async () => {
@@ -27,13 +34,20 @@ export default function AudioPlayer({ src, language, langLabel }) {
     if (isPlaying) {
       audio.pause()
     } else {
-      await audio.play()
+      try {
+        setError(null)
+        await audio.play()
+      } catch (err) {
+        if (err.name !== 'AbortError' && audio === audioRef.current) {
+          setError('Không phát được âm thanh. Nhấn phát để thử lại.')
+        }
+      }
     }
   }
 
   const handleTimeUpdate = () => {
     const audio = audioRef.current
-    if (!audio) return
+    if (!audio || !Number.isFinite(audio.duration) || audio.duration <= 0) return
     const pct = (audio.currentTime / audio.duration) * 100
     setProgress(isNaN(pct) ? 0 : pct)
     setCurrentTime(audio.currentTime)
@@ -47,14 +61,14 @@ export default function AudioPlayer({ src, language, langLabel }) {
     const rect = progressRef.current.getBoundingClientRect()
     const pct = (e.clientX - rect.left) / rect.width
     const audio = audioRef.current
-    if (!audio) return
-    audio.currentTime = pct * audio.duration
+    if (!audio || !Number.isFinite(audio.duration) || audio.duration <= 0) return
+    audio.currentTime = Math.min(1, Math.max(0, pct)) * audio.duration
   }
 
   const handleEnded = () => setIsPlaying(false)
 
   const formatTime = (s) => {
-    if (isNaN(s)) return '0:00'
+    if (!Number.isFinite(s)) return '0:00'
     const m = Math.floor(s / 60)
     const sec = Math.floor(s % 60)
     return `${m}:${sec.toString().padStart(2, '0')}`
@@ -64,21 +78,29 @@ export default function AudioPlayer({ src, language, langLabel }) {
     const audio = audioRef.current
     if (!audio) return
     audio.currentTime = 0
-    audio.play()
+    togglePlayFromStart(audio)
+  }
+
+  const togglePlayFromStart = async (audio) => {
+    try { await audio.play(); setError(null) }
+    catch (err) { if (err.name !== 'AbortError') setError('Không phát được âm thanh. Vui lòng thử lại.') }
   }
 
   return (
     <div className="audio-player">
       <audio
+        key={source}
         ref={audioRef}
-        src={src}
+        src={source}
         onTimeUpdate={handleTimeUpdate}
         onLoadedMetadata={handleLoadedMetadata}
         onPlay={() => setIsPlaying(true)}
         onPause={() => setIsPlaying(false)}
         onEnded={handleEnded}
+        onError={() => { setIsPlaying(false); setError('Không tải được tệp âm thanh. Vui lòng thử lại.') }}
         preload="metadata"
       />
+      {error && <p role="alert" className="text-xs" style={{ color: 'var(--color-error)' }}>{error}</p>}
 
       {/* Language badge */}
       <div className="audio-player__header">
@@ -139,7 +161,7 @@ export default function AudioPlayer({ src, language, langLabel }) {
         </div>
 
         <a
-          href={src}
+          href={source}
           download
           className="audio-player__download-btn"
           title="Tải xuống"

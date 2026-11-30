@@ -1,4 +1,4 @@
-﻿import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { Link } from 'react-router-dom'
 import QRCode from 'qrcode'
 import {
@@ -1082,10 +1082,10 @@ export default function AdminDashboardPage() {
                     <span>Hệ Thống Cơ Sở Dữ Liệu PRD Phần III (Data Dictionary)</span>
                   </div>
                   <h2 className="text-xl font-bold">
-                    Khám Phá Trực Quan 7 Bảng CSDL Bảo Tàng
+                    Khám Phá Trực Quan 8 Bảng SQL Server
                   </h2>
                   <p className="text-xs text-muted" style={{ marginTop: '2px' }}>
-                    Dual-Database Architecture: Hỗ trợ đồng thời <strong>SQLite</strong> (Cục bộ không cần cài đặt) &amp; <strong>PostgreSQL</strong> (Docker Container).
+                    Dữ liệu được lưu trong <strong>Microsoft SQL Server</strong>, quản lý bằng <strong>SSMS</strong>, theo sơ đồ 8 bảng trong tài liệu WAR.
                   </p>
                 </div>
               </div>

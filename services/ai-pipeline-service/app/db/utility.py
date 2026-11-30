@@ -1,7 +1,7 @@
 # --------------------------------------------------------------
 #  DB Utility helpers for the Admin UI
 # --------------------------------------------------------------
-from sqlalchemy import inspect, text
+from sqlalchemy import inspect, select, Table, MetaData
 from sqlalchemy.orm import Session
 from typing import List, Dict, Any
 
@@ -20,7 +20,7 @@ def fetch_table_rows(db: Session, table: str, limit: int = 100) -> List[Dict[str
     """
     if table not in list_table_names(db):
         raise ValueError(f"Unknown table: {table}")
-    sql = text(f'SELECT * FROM "{table}" LIMIT :limit')
-    result = db.execute(sql, {"limit": limit})
-    rows = [dict(row) for row in result.fetchall()]
+    reflected = Table(table, MetaData(), autoload_with=db.get_bind())
+    result = db.execute(select(reflected).limit(max(1, min(limit, 500))))
+    rows = [dict(row._mapping) for row in result.fetchall()]
     return rows
